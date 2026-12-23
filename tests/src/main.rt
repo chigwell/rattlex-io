@@ -1,0 +1,126 @@
+#![dialect(Rust)]
+
+use rattlex_io::{BytesIO, Error};
+
+fn views() {
+    let mut f = BytesIO::from_bytes(b"abc");
+    let snapshot = f.getvalue().unwrap();
+    let a = f.getbuffer().unwrap();
+    let b = f.getbuffer().unwrap();
+    f.view_set(a, 1, b'X').unwrap();
+    assert_eq!(f.view(b).unwrap(), b"aXc");
+    assert_eq!(f.getvalue().unwrap(), b"aXc".to_vec());
+    assert_eq!(snapshot, b"abc".to_vec());
+    assert_eq!(f.view_set(b, 3, 0), Err(Error::IndexError));
+    assert_eq!(f.view_get(b, -4), Err(Error::IndexError));
+    f.view_mut(b).unwrap()[2] = b'Z';
+    assert_eq!(f.view_get(a, -1), Ok(b'Z'));
+    assert_eq!(f.read(3).unwrap(), b"aXZ".to_vec());
+    assert_eq!(f.write(b""), Err(Error::BufferError));
+    assert_eq!(f.write(b"d"), Err(Error::BufferError));
+    assert_eq!(f.truncate(Some(-1)), Err(Error::BufferError));
+    assert_eq!(f.close(), Err(Error::BufferError));
+    assert_eq!(f.writelines(&[]), Ok(()));
+    assert_eq!(f.writelines(&[Vec::new()]), Err(Error::BufferError));
+    f.release(a).unwrap();
+    f.release(a).unwrap();
+    assert_eq!(f.view_get(a, 0), Err(Error::ValueError));
+    assert_eq!(f.close(), Err(Error::BufferError));
+    f.release(b).unwrap();
+    let c = f.getbuffer().unwrap();
+    assert_ne!(c, a);
+    assert_ne!(c, b);
+    assert_eq!(f.view_get(a, 0), Err(Error::ValueError));
+    f.release(c).unwrap();
+    f.close().unwrap();
+}
+
+fn positions() {
+    let mut f = BytesIO::new();
+    assert_eq!(f.seek(3, 0), Ok(3));
+    assert_eq!(f.write(b""), Ok(0));
+    assert_eq!(f.getvalue().unwrap().len(), 0);
+    assert_eq!(f.read(-1).unwrap().len(), 0);
+    assert_eq!(f.truncate(None), Ok(3));
+    assert_eq!(f.getvalue().unwrap().len(), 0);
+    assert_eq!(f.write(b"abc"), Ok(3));
+    assert_eq!(f.getvalue().unwrap(), b"\0\0\0abc".to_vec());
+    assert_eq!(f.seek(-2, 1), Ok(4));
+    assert_eq!(f.write(b"XYZ"), Ok(3));
+    assert_eq!(f.getvalue().unwrap(), b"\0\0\0aXYZ".to_vec());
+    assert_eq!(f.seek(-1, 2), Ok(6));
+    assert_eq!(f.truncate(Some(2)), Ok(2));
+    assert_eq!(f.tell(), Ok(6));
+    assert_eq!(f.seek(-100, 1), Ok(0));
+    assert_eq!(f.seek(-100, 2), Ok(0));
+    assert_eq!(f.write(b"ab"), Ok(2));
+    assert_eq!(f.write(b"\xff"), Ok(1));
+    assert_eq!(f.seek(0, 0), Ok(0));
+    assert_eq!(f.read(0).unwrap().len(), 0);
+    assert_eq!(f.read1(1).unwrap(), b"a".to_vec());
+    let mut dest = [42u8; 4];
+    assert_eq!(f.readinto1(&mut dest), Ok(2));
+    assert_eq!(dest, [98, 255, 42, 42]);
+    assert_eq!(f.readinto(&mut dest), Ok(0));
+    assert_eq!(f.tell(), Ok(3));
+    assert_eq!(f.seek(-1, 0), Err(Error::ValueError));
+    assert_eq!(f.seek(0, 3), Err(Error::ValueError));
+    assert_eq!(f.truncate(Some(-4)), Err(Error::ValueError));
+    assert_eq!(f.seek(i64::MAX, 1), Err(Error::OverflowError));
+    assert_eq!(f.tell(), Ok(3));
+    assert_eq!(f.seek(i64::MAX, 0), Ok(i64::MAX as usize));
+    assert_eq!(f.readinto(&mut dest), Ok(0));
+    assert_eq!(f.write(b"x"), Err(Error::OverflowError));
+    assert_eq!(f.tell(), Ok(i64::MAX as usize));
+    assert_eq!(f.getvalue().unwrap(), b"ab\xff".to_vec());
+}
+
+fn lines() {
+    let mut f = BytesIO::with_capacity(9);
+    f.writelines(&[b"ab\n".to_vec(), b"\n".to_vec(), b"xyz".to_vec()]).unwrap();
+    f.seek(0, 0).unwrap();
+    assert_eq!(f.readline(2).unwrap(), b"ab".to_vec());
+    assert_eq!(f.readlines(1).unwrap(), vec![b"\n".to_vec()]);
+    assert_eq!(f.readlines(-1).unwrap(), vec![b"\n".to_vec(), b"xyz".to_vec()]);
+    assert_eq!(f.next_line().unwrap(), None);
+    f.seek(0, 0).unwrap();
+    let mut lines = Vec::new();
+    for result in &mut f {
+        lines.push(result.unwrap());
+    }
+    assert_eq!(lines, vec![b"ab\n".to_vec(), b"\n".to_vec(), b"xyz".to_vec()]);
+}
+
+fn lifecycle() {
+    let mut f = BytesIO::new();
+    f.enter().unwrap();
+    assert!(!f.closed());
+    assert_eq!(f.isatty(), Ok(false));
+    assert_eq!(f.readable(), Ok(true));
+    assert_eq!(f.writable(), Ok(true));
+    assert_eq!(f.seekable(), Ok(true));
+    f.flush().unwrap();
+    f.exit().unwrap();
+    assert!(f.closed());
+    assert_eq!(f.close(), Ok(()));
+    assert_eq!(f.enter(), Err(Error::ValueError));
+    assert_eq!(f.fileno(), Err(Error::UnsupportedOperation));
+    assert_eq!(f.detach(), Err(Error::UnsupportedOperation));
+    assert_eq!(f.getvalue(), Err(Error::ValueError));
+    assert_eq!(f.read(-1), Err(Error::ValueError));
+    assert_eq!(f.write(b""), Err(Error::ValueError));
+    assert_eq!(f.writelines(&[]), Err(Error::ValueError));
+    assert_eq!(f.flush(), Err(Error::ValueError));
+    assert_eq!(f.getbuffer(), Err(Error::ValueError));
+    let mut it = f.lines();
+    assert_eq!(it.next(), Some(Err(Error::ValueError)));
+    assert_eq!(it.next(), None);
+}
+
+fn main() {
+    views();
+    positions();
+    lines();
+    lifecycle();
+    println!("rattlex-io native tests passed");
+}

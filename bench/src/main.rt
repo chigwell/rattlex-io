@@ -1,0 +1,85 @@
+#![dialect(Rust)]
+use rattlex_io::BytesIO;
+use std::time::Instant;
+use std::hint::black_box;
+
+const TOTAL: usize = 4 * 1024 * 1024;
+
+fn measure(mode: usize, block: usize, initial: &[u8]) {
+    let count = TOTAL / block;
+    let mut src = Vec::with_capacity(block);
+    for i in 0..block { src.push(((i + 7) % 251) as u8); }
+    let mut offsets = Vec::with_capacity(count);
+    for i in 0..count { offsets.push(i * 2654435761usize % count * block); }
+    let mut dest = vec![0u8; TOTAL];
+    let mut f = match mode {
+        1 => BytesIO::new(),
+        2 => BytesIO::with_capacity(TOTAL),
+        _ => BytesIO::from_bytes(initial),
+    };
+    black_box(&mut dest);
+    black_box(&mut f);
+    let start = Instant::now();
+    match mode {
+        0 => {
+            for chunk in dest.chunks_mut(block) {
+                assert_eq!(f.readinto(chunk).unwrap(), block);
+            }
+        }
+        1 | 2 => {
+            for _ in 0..count {
+                assert_eq!(f.write(&src).unwrap(), block);
+            }
+        }
+        3 => {
+            for &off in &offsets {
+                f.seek(off as i64, 0).unwrap();
+                assert_eq!(f.write(&src).unwrap(), block);
+            }
+        }
+        _ => {
+            for (i, &off) in offsets.iter().enumerate() {
+                f.seek(off as i64, 0).unwrap();
+                if i % 2 == 0 {
+                    assert_eq!(f.write(&src).unwrap(), block);
+                } else {
+                    let p = i * block;
+                    assert_eq!(f.readinto(&mut dest[p..p + block]).unwrap(), block);
+                }
+            }
+        }
+    }
+    black_box(&mut f);
+    black_box(&mut dest);
+    let ns = start.elapsed().as_nanos() as u64;
+
+    let data = f.getvalue().unwrap();
+    let pos = f.tell().unwrap();
+    assert_eq!(pos, if mode >= 3 { offsets[count-1] + block } else { TOTAL });
+    assert_eq!(data.len(), TOTAL);
+    let mut digest = pos;
+    for i in 0..count {
+        let p = i * block;
+        let j = if mode >= 3 { offsets[i] } else { p };
+        let read = mode == 0 || (mode == 4 && i % 2 == 1);
+        let expected = if read { &initial[j..j+block] } else { src.as_slice() };
+        assert_eq!(&data[j..j+block], expected);
+        if read {
+            assert_eq!(&dest[p..p+block], expected);
+        } else {
+            assert!(dest[p..p+block].iter().all(|&v| v == 0));
+        }
+    }
+    for &v in &data { digest += v as usize; }
+    for &v in &dest { digest += 3 * v as usize; }
+    let name = ["read", "grow", "reserve", "random", "mixed"][mode];
+    println!("{} {} {} {}", name, block, ns, digest);
+}
+
+fn main() {
+    let mut initial = Vec::with_capacity(TOTAL);
+    for i in 0..TOTAL { initial.push((i % 251) as u8); }
+    for &block in &[16usize, 256, 4096, 65536] {
+        for mode in 0..5 { measure(mode, block, &initial); }
+    }
+}

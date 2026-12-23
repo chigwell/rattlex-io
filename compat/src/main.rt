@@ -1,0 +1,102 @@
+#![dialect(Rust)]
+
+// Stdin carries a method name and decimal arguments. Binary payloads are
+// length-prefixed. This runner never reads golden outputs or CPython state.
+use rattlex_io::BytesIO;
+
+fn bytes(args: &[i64], index: &mut usize) -> Vec<u8> {
+    let n = args[*index] as usize;
+    *index += 1;
+    let mut value = Vec::new();
+    for _ in 0..n {
+        value.push(args[*index] as u8);
+        *index += 1;
+    }
+    value
+}
+
+fn run(stream: &mut BytesIO, op: &str, args: &[i64], snapshot: &mut Vec<u8>) {
+    let mut index = 0;
+    let mut dst = Vec::new();
+    match op {
+        "new" => {
+            *stream = BytesIO::from_bytes(&bytes(args, &mut index));
+            *snapshot = Vec::new();
+            print!("Ok(())");
+        }
+        "seek" => print!("{:?}", stream.seek(args[0], args[1] as i32)),
+        "tell" => print!("{:?}", stream.tell()),
+        "truncate" => {
+            let size = if args.is_empty() { None } else { Some(args[0]) };
+            print!("{:?}", stream.truncate(size));
+        }
+        "read" => print!("{:?}", stream.read(args[0])),
+        "read1" => print!("{:?}", stream.read1(args[0])),
+        "readinto" => {
+            dst = bytes(args, &mut index);
+            print!("{:?}", stream.readinto(&mut dst));
+        }
+        "readinto1" => {
+            dst = bytes(args, &mut index);
+            print!("{:?}", stream.readinto1(&mut dst));
+        }
+        "write" => print!("{:?}", stream.write(&bytes(args, &mut index))),
+        "readline" => print!("{:?}", stream.readline(args[0])),
+        "readlines" => print!("{:?}", stream.readlines(args[0])),
+        "writelines" => {
+            let mut lines = Vec::new();
+            while index < args.len() {
+                lines.push(bytes(args, &mut index));
+            }
+            print!("{:?}", stream.writelines(&lines));
+        }
+        "next_line" => print!("{:?}", stream.next_line()),
+        "getvalue" => print!("{:?}", stream.getvalue()),
+        "save" => {
+            match stream.getvalue() {
+                Ok(value) => {
+                    *snapshot = value;
+                    print!("Ok(())");
+                }
+                Err(error) => print!("Err({:?})", error),
+            }
+        }
+        "snapshot" => print!("Ok({:?})", snapshot),
+        "getbuffer" => print!("{:?}", stream.getbuffer()),
+        "view" => print!("{:?}", stream.view(args[0] as usize)),
+        "view_get" => print!("{:?}", stream.view_get(args[0] as usize, args[1])),
+        "view_set" => print!("{:?}", stream.view_set(args[0] as usize, args[1], args[2] as u8)),
+        "release" => print!("{:?}", stream.release(args[0] as usize)),
+        "enter" => print!("{:?}", stream.enter()),
+        "exit" => print!("{:?}", stream.exit()),
+        "close" => print!("{:?}", stream.close()),
+        "closed" => print!("Ok({})", stream.closed()),
+        "flush" => print!("{:?}", stream.flush()),
+        "detach" => print!("{:?}", stream.detach()),
+        "fileno" => print!("{:?}", stream.fileno()),
+        "isatty" => print!("{:?}", stream.isatty()),
+        "readable" => print!("{:?}", stream.readable()),
+        "writable" => print!("{:?}", stream.writable()),
+        "seekable" => print!("{:?}", stream.seekable()),
+        _ => panic!("unknown operation"),
+    }
+    println!("|{:?}|{:?}|{}|{:?}", stream.tell(), stream.getvalue(), stream.closed(), dst);
+}
+
+fn main() {
+    let mut stream = BytesIO::new();
+    let mut snapshot = Vec::new();
+    loop {
+        let mut line = String::new();
+        if std::io::stdin().read_line(&mut line).unwrap() == 0 {
+            break;
+        }
+        let mut parts = line.split_ascii_whitespace();
+        let op = parts.next().unwrap();
+        let mut args = Vec::new();
+        for token in parts {
+            args.push(token.parse::<i64>().unwrap());
+        }
+        run(&mut stream, op, &args, &mut snapshot);
+    }
+}

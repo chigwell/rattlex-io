@@ -1,0 +1,10 @@
+load("@rattlex//bazel:rules.bzl", "rattlex_binary")
+
+rattlex_binary(
+    name = "io_bench",
+    o3 = True,
+    deps = [
+        "//:rattlex_io",
+        "@rattlex//library/std",
+    ],
+)

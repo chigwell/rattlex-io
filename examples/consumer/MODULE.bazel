@@ -1,0 +1,8 @@
+module(name = "io_consumer", version = "0.1.0")
+
+# BEGIN rpack dependencies
+bazel_dep(name = "rattlex")
+local_path_override(module_name = "rattlex", path = "../../../rattlex/rattlex")
+bazel_dep(name = "rattlex_io")
+local_path_override(module_name = "rattlex_io", path = "../..")
+# END rpack dependencies

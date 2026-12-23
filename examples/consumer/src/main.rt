@@ -1,0 +1,23 @@
+#![dialect(Rust)]
+
+use rattlex_io::{BytesIO, Error};
+
+fn main() {
+    let mut stream = BytesIO::from_bytes(b"abc");
+    let original = stream.getvalue().unwrap();
+    let first = stream.getbuffer().unwrap();
+    let second = stream.getbuffer().unwrap();
+    stream.view_set(first, 1, b'X').unwrap();
+    assert_eq!(stream.view_get(second, 1).unwrap(), b'X');
+    assert_eq!(original.as_slice(), b"abc");
+    stream.release(first).unwrap();
+    assert_eq!(stream.close(), Err(Error::BufferError));
+    stream.release(second).unwrap();
+
+    stream.seek(0, 2).unwrap();
+    stream.write(b"\n").unwrap();
+    stream.seek(0, 0).unwrap();
+    assert_eq!(stream.readline(-1).unwrap().as_slice(), b"aXc\n");
+    stream.close().unwrap();
+    println!("rattlex_io consumer passed");
+}

@@ -1,0 +1,75 @@
+#![dialect(Rattlex)]
+
+#[inline]
+#[total]
+pub fn read_count(len: usize, pos: usize, cap: usize) -> usize
+    ensures { result ≡ min cap (len - pos) }
+    ensures bounds { (result ≤ cap) × (0 < result → pos + result ≤ len) }
+{
+    if pos >= len { return 0; }
+    let rest = len - pos;
+    if cap < rest { cap } else { rest }
+}
+
+#[inline]
+#[total]
+pub fn end(pos: usize, count: usize, limit: usize) -> usize
+    ensures { result ≡ min (pos + count) limit }
+{
+    if pos > limit || count > limit - pos { limit } else { pos + count }
+}
+
+#[inline]
+#[total]
+pub fn shrink(len: usize, size: usize) -> usize
+    ensures { result ≡ min len size }
+{
+    if size < len { size } else { len }
+}
+
+#[inline]
+#[total]
+pub fn overwrite(buf: &mut [u8], pos: usize, data: &[u8])
+    ensures fits {
+        pos + length data.now ≤ length buf.old →
+        buf.new ≡ take pos buf.old ++ (data.now ++ drop (length data.now) (drop pos buf.old)) }
+    ensures unchanged { length buf.old < pos + length data.now → buf.new ≡ buf.old }
+{
+    if pos <= buf.len() && data.len() <= buf.len() - pos {
+        buf.split_at_mut(pos).1.split_at_mut(data.len()).0.copy_from_slice(data);
+    }
+}
+
+#[inline]
+#[total]
+pub fn copy_out(buf: &[u8], pos: usize, dst: &mut [u8]) -> usize
+    ensures count { result ≡ min (length dst.old) (length buf.now - pos) }
+    ensures bytes {
+        dst.new ≡ take result (drop pos buf.now) ++ drop result dst.old
+    }
+{
+    let n = read_count(buf.len(), pos, dst.len());
+    if n != 0 {
+        dst.split_at_mut(n).0.copy_from_slice(buf.split_at(pos).1.split_at(n).0);
+    }
+    n
+}
+
+/// A relative seek clamps a negative result at zero. A positive
+/// displacement past the signed stream limit leaves the cursor unchanged.
+#[inline]
+#[total]
+pub fn relative(base: usize, delta: usize, backward: bool, limit: usize) -> Option<usize>
+    ensures back { backward ≡ true → result ≡ Some (base - delta) }
+    ensures forward {
+        backward ≡ false → base + delta ≤ limit → result ≡ Some (base + delta)
+    }
+    ensures overflow {
+        backward ≡ false → limit < base + delta → result ≡ None
+    }
+{
+    if backward {
+        return Some(if delta > base { 0 } else { base - delta });
+    }
+    if base > limit || delta > limit - base { None } else { Some(base + delta) }
+}

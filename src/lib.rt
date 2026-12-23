@@ -1,0 +1,310 @@
+#![dialect(Rust)]
+#![targets("x86_64-linux")]
+
+//! An in-memory binary stream with CPython BytesIO semantics.
+//! View handles are local to the issuing stream. Only the owner lends slices.
+
+mod kernel;
+mod storage;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Error {
+    ValueError,
+    BufferError,
+    OverflowError,
+    UnsupportedOperation,
+    IndexError,
+    MemoryError,
+}
+
+pub struct BytesIO {
+    data: Vec<u8>,
+    pos: usize,
+    closed: bool,
+    views: Vec<usize>,
+    issued: usize,
+}
+
+pub struct Lines<'a> {
+    stream: &'a mut BytesIO,
+    done: bool,
+}
+
+impl Iterator for Lines<'_> {
+    type Item = Result<Vec<u8>, Error>;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        if self.done { return None; }
+        match self.stream.next_line() {
+            Ok(Some(line)) => Some(Ok(line)),
+            Ok(None) => { self.done = true; None }
+            Err(e) => { self.done = true; Some(Err(e)) }
+        }
+    }
+}
+
+fn read_limit(size: i64) -> usize {
+    if size < 0 { usize::MAX } else { size as usize }
+}
+
+impl BytesIO {
+    pub fn new() -> Self {
+        Self::with_capacity(0)
+    }
+
+    /// Reserve storage without changing the stream length.
+    pub fn with_capacity(capacity: usize) -> Self {
+        BytesIO {
+            data: Vec::with_capacity(capacity),
+            pos: 0,
+            closed: false,
+            views: Vec::new(),
+            issued: 0,
+        }
+    }
+
+    pub fn from_bytes(initial: &[u8]) -> Self {
+        let mut stream = Self::new();
+        stream.data = initial.to_vec();
+        stream
+    }
+
+    #[inline]
+    fn check_open(&self) -> Result<(), Error> {
+        if self.closed { Err(Error::ValueError) } else { Ok(()) }
+    }
+
+    #[inline]
+    fn check_write(&self) -> Result<(), Error> {
+        self.check_open()?;
+        if self.views.is_empty() { Ok(()) } else { Err(Error::BufferError) }
+    }
+
+    pub fn closed(&self) -> bool { self.closed }
+
+    pub fn close(&mut self) -> Result<(), Error> {
+        if !self.views.is_empty() { return Err(Error::BufferError); }
+        self.data = Vec::new();
+        self.views = Vec::new();
+        self.closed = true;
+        Ok(())
+    }
+
+    pub fn enter(&self) -> Result<(), Error> { self.check_open() }
+    pub fn exit(&mut self) -> Result<(), Error> { self.close() }
+    pub fn flush(&self) -> Result<(), Error> { self.check_open() }
+    pub fn readable(&self) -> Result<bool, Error> { self.check_open()?; Ok(true) }
+    pub fn writable(&self) -> Result<bool, Error> { self.check_open()?; Ok(true) }
+    pub fn seekable(&self) -> Result<bool, Error> { self.check_open()?; Ok(true) }
+    pub fn isatty(&self) -> Result<bool, Error> { self.check_open()?; Ok(false) }
+    pub fn detach(&self) -> Result<(), Error> { Err(Error::UnsupportedOperation) }
+    pub fn fileno(&self) -> Result<i32, Error> { Err(Error::UnsupportedOperation) }
+
+    #[inline]
+    pub fn tell(&self) -> Result<usize, Error> {
+        self.check_open()?;
+        Ok(self.pos)
+    }
+
+    #[inline]
+    pub fn seek(&mut self, offset: i64, whence: i32) -> Result<usize, Error> {
+        self.check_open()?;
+        if whence == 0 {
+            if offset < 0 { return Err(Error::ValueError); }
+            self.pos = offset as usize;
+        } else {
+            let base = match whence {
+                1 => self.pos,
+                2 => self.data.len(),
+                _ => return Err(Error::ValueError),
+            };
+            match kernel::relative(base, offset.unsigned_abs() as usize, offset < 0, i64::MAX as usize) {
+                None => return Err(Error::OverflowError),
+                Some(p) => self.pos = p,
+            }
+        }
+        Ok(self.pos)
+    }
+
+    /// Return the requested size even when the stream was already shorter.
+    pub fn truncate(&mut self, size: Option<i64>) -> Result<usize, Error> {
+        self.check_write()?;
+        let n = size.unwrap_or(self.pos as i64);
+        if n < 0 { return Err(Error::ValueError); }
+        let keep = kernel::shrink(self.data.len(), n as usize);
+        storage::shorten(&mut self.data, keep);
+        Ok(n as usize)
+    }
+
+    /// A seek beyond EOF leaves the logical length unchanged until a
+    /// nonempty write. Check the full extent before touching any bytes.
+    #[inline]
+    pub fn write(&mut self, data: &[u8]) -> Result<usize, Error> {
+        self.check_write()?;
+        if data.is_empty() { return Ok(0); }
+        let pos = self.pos;
+        if data.len() > (i64::MAX as usize) - pos { return Err(Error::OverflowError); }
+        let end = kernel::end(pos, data.len(), usize::MAX);
+        let len = self.data.len();
+        if pos == len {
+            if !storage::append(&mut self.data, data) { return Err(Error::MemoryError); }
+        } else if end <= len {
+            kernel::overwrite(self.data.as_mut_slice(), pos, data);
+        } else {
+            self.grow_at(pos, end, data)?;
+        }
+        self.pos = end;
+        Ok(data.len())
+    }
+
+    // Keep the uncommon gap and partial-overwrite cases out of the hot path.
+    #[inline(never)]
+    fn grow_at(&mut self, pos: usize, end: usize, data: &[u8]) -> Result<(), Error> {
+        let len = self.data.len();
+        if self.data.try_reserve(end - len).is_err() { return Err(Error::MemoryError); }
+        if pos > len { storage::pad(&mut self.data, pos); }
+        let overlap = len.saturating_sub(pos);
+        if overlap > 0 {
+            kernel::overwrite(self.data.as_mut_slice(), pos, &data[..overlap]);
+        }
+        self.data.extend_from_bytes(&data[overlap..]);
+        Ok(())
+    }
+
+    pub fn writelines(&mut self, lines: &[Vec<u8>]) -> Result<(), Error> {
+        self.check_open()?;
+        for line in lines { self.write(line.as_slice())?; }
+        Ok(())
+    }
+
+    #[inline]
+    pub fn readinto(&mut self, dest: &mut [u8]) -> Result<usize, Error> {
+        self.check_open()?;
+        let pos = self.pos;
+        let count = kernel::copy_out(self.data.as_slice(), pos, dest);
+        self.pos = kernel::end(pos, count, usize::MAX);
+        Ok(count)
+    }
+
+    pub fn readinto1(&mut self, dest: &mut [u8]) -> Result<usize, Error> {
+        self.readinto(dest)
+    }
+
+    fn read_part(&mut self, size: i64, line: bool) -> Result<Vec<u8>, Error> {
+        self.check_open()?;
+        let pos = self.pos;
+        let count = kernel::read_count(self.data.len(), pos, read_limit(size));
+        if count == 0 { return Ok(Vec::new()); }
+        let mut end = kernel::end(pos, count, usize::MAX);
+        if line {
+            let mut i = pos;
+            while i < end {
+                if self.data[i] == b'\n' { end = i + 1; break; }
+                i += 1;
+            }
+        }
+        let mut out = Vec::new();
+        if out.try_extend_from_copies(&self.data[pos..end]).is_err() { return Err(Error::MemoryError); }
+        self.pos = end;
+        Ok(out)
+    }
+
+    pub fn read(&mut self, size: i64) -> Result<Vec<u8>, Error> {
+        self.read_part(size, false)
+    }
+
+    pub fn read1(&mut self, size: i64) -> Result<Vec<u8>, Error> { self.read(size) }
+
+    pub fn readline(&mut self, size: i64) -> Result<Vec<u8>, Error> {
+        self.read_part(size, true)
+    }
+
+    pub fn next_line(&mut self) -> Result<Option<Vec<u8>>, Error> {
+        let line = self.readline(-1)?;
+        if line.is_empty() { Ok(None) } else { Ok(Some(line)) }
+    }
+
+    pub fn lines(&mut self) -> Lines<'_> {
+        Lines { stream: self, done: false }
+    }
+
+    pub fn readlines(&mut self, hint: i64) -> Result<Vec<Vec<u8>>, Error> {
+        let mut out = Vec::new();
+        let mut total = 0usize;
+        while let Some(line) = self.next_line()? {
+            total += line.len();
+            out.push(line);
+            if hint > 0 && total >= hint as usize { break; }
+        }
+        Ok(out)
+    }
+
+    /// A snapshot remains independent of subsequent changes through any view.
+    pub fn getvalue(&self) -> Result<Vec<u8>, Error> {
+        self.check_open()?;
+        let mut out = Vec::new();
+        if out.try_extend_from_copies(self.data.as_slice()).is_err() { return Err(Error::MemoryError); }
+        Ok(out)
+    }
+
+    /// Obtain a new stream-local handle. No bytes are copied or pinned by pointer.
+    pub fn getbuffer(&mut self) -> Result<usize, Error> {
+        self.check_open()?;
+        if self.issued == usize::MAX { return Err(Error::OverflowError); }
+        let handle = self.issued + 1;
+        if self.views.try_push(handle).is_err() { return Err(Error::MemoryError); }
+        self.issued = handle;
+        Ok(handle)
+    }
+
+    /// Release is idempotent. Never reuse an old handle.
+    pub fn release(&mut self, handle: usize) -> Result<(), Error> {
+        if handle == 0 || handle > self.issued { return Err(Error::ValueError); }
+        for i in 0..self.views.len() {
+            if self.views[i] == handle {
+                self.views.swap_remove(i);
+                break;
+            }
+        }
+        Ok(())
+    }
+
+    fn check_view(&self, handle: usize) -> Result<(), Error> {
+        if self.views.contains(&handle) { Ok(()) } else { Err(Error::ValueError) }
+    }
+
+    pub fn view(&self, handle: usize) -> Result<&[u8], Error> {
+        self.check_view(handle)?;
+        Ok(self.data.as_slice())
+    }
+
+    pub fn view_mut(&mut self, handle: usize) -> Result<&mut [u8], Error> {
+        self.check_view(handle)?;
+        Ok(self.data.as_mut_slice())
+    }
+
+    fn view_index(&self, handle: usize, index: i64) -> Result<usize, Error> {
+        self.check_view(handle)?;
+        let len = self.data.len() as i64;
+        let i = if index < 0 { len + index } else { index };
+        if i < 0 || i >= len { Err(Error::IndexError) } else { Ok(i as usize) }
+    }
+
+    pub fn view_get(&self, handle: usize, index: i64) -> Result<u8, Error> {
+        let i = self.view_index(handle, index)?;
+        Ok(self.data[i])
+    }
+
+    pub fn view_set(&mut self, handle: usize, index: i64, byte: u8) -> Result<(), Error> {
+        let i = self.view_index(handle, index)?;
+        self.data[i] = byte;
+        Ok(())
+    }
+}
+
+impl<'a> IntoIterator for &'a mut BytesIO {
+    type Item = Result<Vec<u8>, Error>;
+    type IntoIter = Lines<'a>;
+
+    fn into_iter(self) -> Lines<'a> { self.lines() }
+}

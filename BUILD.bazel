@@ -1,0 +1,7 @@
+load("@rattlex//bazel:rules.bzl", "rattlex_library")
+
+rattlex_library(
+    name = "rattlex_io",
+    deps = ["@rattlex//library/std"],
+    visibility = ["//visibility:public"],
+)

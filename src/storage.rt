@@ -1,0 +1,28 @@
+#![dialect(Rattlex)]
+
+ghost { from native.List use replicate };
+
+#[inline]
+pub fn shorten(buf: &mut Vec<u8>, size: usize)
+    ensures { buf.new ≡ take size buf.old }
+{
+    buf.truncate(size);
+}
+
+#[inline]
+pub fn pad(buf: &mut Vec<u8>, pos: usize)
+    ensures { buf.new ≡ take pos buf.old ++ replicate (pos - length buf.old) 0 }
+{
+    buf.resize_with_copies(pos, 0);
+}
+
+#[inline]
+pub fn append(buf: &mut Vec<u8>, src: &[u8]) -> bool
+    ensures added { result ≡ true → buf.new ≡ buf.old ++ src.now }
+    ensures preserved { result ≡ false → buf.new ≡ buf.old }
+{
+    match buf.try_extend_from_copies(src) {
+        Ok(()) => true,
+        Err(_) => false,
+    }
+}

@@ -1,0 +1,3 @@
+load("@rattlex//bazel:rules.bzl", "rattlex_library")
+
+rattlex_library(name = "io_kernel")
